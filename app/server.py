@@ -35,13 +35,14 @@ def index():
 
 @app.post("/api/session")
 def create_session():
-    """开场：阻塞流数上限 + 每拍可发字节数。"""
+    """开场：阻塞流数上限 + 每拍可发字节数 + 是否启用提前确认。"""
     global STATE
     body = request.get_json(force=True, silent=True) or {}
     max_blocked = int(body.get("max_blocked", 2))
     budget = int(body.get("budget", 32))
+    early_ack = bool(body.get("early_ack", False))
     with _LOCK:
-        STATE = engine.create_session(max_blocked, budget)
+        STATE = engine.create_session(max_blocked, budget, early_ack=early_ack)
         return jsonify(STATE.to_dict())
 
 
@@ -103,7 +104,8 @@ def sample_blocking():
         body = request.get_json(force=True, silent=True) or {}
         max_blocked = int(body.get("max_blocked", 2))
         budget = int(body.get("budget", 24))
-        STATE = engine.create_session(max_blocked, budget)
+        early_ack = bool(body.get("early_ack", False))
+        STATE = engine.create_session(max_blocked, budget, early_ack=early_ack)
         # ls-qpack 的启发式（实测）：
         #   第 1 次出现的 name+value 只发字面量（自包含，RIC=0）；
         #   第 2 次出现时生成 Insert With Name Reference 指令，头块 RIC>0；
@@ -122,6 +124,29 @@ def sample_blocking():
             "sample",
             "样例已载入：恢复编码器流并继续推进，即可看到 blocked-a 表项到齐后交付；"
             "把开场 max_blocked 调大后可再加入相同请求观察更多并发阻塞流")
+        return jsonify(STATE.to_dict())
+
+
+@app.post("/api/sample/early-ack")
+def sample_early_ack():
+    """一键载入提前确认教学场景：max_blocked=1、小额度，制造跨拍长头块。
+
+    只入队不推进；配合逐拍推进与“两拍之间加入请求”，可观察：
+    插入指令刚收齐且只剩 1B 额度的一拍 -> 下一拍开头提前 ICI 入队 ->
+    头块收齐前编码器已确认插入。
+    """
+    global STATE
+    with _LOCK:
+        body = request.get_json(force=True, silent=True) or {}
+        budget = int(body.get("budget", 4))
+        STATE = engine.create_session(max_blocked=1, budget=budget, early_ack=True)
+        warm = [("x-trace-id", "trace-early-ack-demo-0001")]
+        engine.add_request(STATE, "/warm-1", warm)  # 第 1 次：自包含长头块（50B）
+        engine.add_request(STATE, "/warm-2", warm)  # 第 2 次：37B 插入指令 + 14B 引用头块
+        STATE.log_event(
+            "sample",
+            "提前确认样例已载入（max_blocked=1，提前确认开启）：逐拍推进，"
+            "在插入指令刚收齐的下一拍开头观察解码器流上的提前 ICI")
         return jsonify(STATE.to_dict())
 
 

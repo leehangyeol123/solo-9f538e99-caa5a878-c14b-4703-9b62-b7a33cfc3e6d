@@ -37,6 +37,18 @@ main { padding: 12px 28px 48px; max-width: 1280px; margin: 0 auto; }
 .row.wrap { flex-wrap: wrap; }
 label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 label.grow { flex: 1; }
+label.check { flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; }
+label.check input { width: auto; }
+#ack-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 8px 18px;
+  background: #121a2c;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  padding: 12px;
+}
+#ack-board strong { color: var(--green); }
 input, select, textarea {
   background: #0d1322;
   border: 1px solid var(--card-border);

@@ -23,10 +23,15 @@
       <label>每拍可发字节数 (budget)
         <input id="budget" type="number" min="1" value="24">
       </label>
+      <label class="check">启用提前确认 (early_ack)
+        <input id="early-ack" type="checkbox">
+      </label>
       <button id="btn-init" class="primary">初始化会话</button>
       <button id="btn-sample">载入阻塞复现样例</button>
+      <button id="btn-sample-early">载入提前确认样例</button>
     </div>
-    <p class="hint">样例：先热表 → 暂停编码器流 → 加入引用新表项的请求；逐拍推进即可看到流进入等待、恢复后交付。</p>
+    <p class="hint">样例：先热表 → 暂停编码器流 → 加入引用新表项的请求；逐拍推进即可看到流进入等待、恢复后交付。
+      提前确认开启后，完整插入到齐（即使引用它的长头块没发完）也会在下一拍开头回 Insert Count Increment。</p>
   </section>
 
   <!-- 2. 控制区 -->
@@ -64,11 +69,17 @@
       <thead>
         <tr>
           <th>流 ID</th><th>:path</th><th>状态</th><th>加入拍</th><th>交付拍</th>
-          <th>头块字节</th><th>编码器指令</th><th>流上已发</th><th>解码后头字段</th>
+          <th>RIC</th><th>头块字节</th><th>编码器指令</th><th>流上已发</th><th>解码后头字段</th>
         </tr>
       </thead>
       <tbody></tbody>
     </table>
+  </section>
+
+  <!-- 4b. 插入与确认记账 -->
+  <section class="card">
+    <h2>4b. 动态表插入 / 反馈确认记账</h2>
+    <div id="ack-board" class="mono small"></div>
   </section>
 
   <!-- 5. 待发字节队列 -->
@@ -82,7 +93,8 @@
     <h2>6. 逐拍实发字节与交付记录</h2>
     <table id="history-table">
       <thead>
-        <tr><th>拍</th><th>额度</th><th>实发字节</th><th>分流明细</th><th>本拍交付</th><th>仍在等待</th><th>编码器流</th></tr>
+        <tr><th>拍</th><th>额度</th><th>实发字节</th><th>分流明细</th><th>节确认实发</th>
+          <th>ICI 实发</th><th>已见插入</th><th>编码器已确认插入</th><th>本拍交付</th><th>仍在等待</th><th>编码器流</th></tr>
       </thead>
       <tbody></tbody>
     </table>

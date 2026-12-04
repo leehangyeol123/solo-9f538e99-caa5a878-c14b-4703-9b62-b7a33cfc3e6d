@@ -19,8 +19,12 @@
 | 能独立解码的流照常交付 | RIC=0 的自包含头块不依赖动态表，直接交付 |
 | 表项到齐后继续解码 | `feed_encoder()` 返回解除阻塞的流 ID，`resume_header()` 恢复，**每条流只交付一次** |
 | 解码器反馈送回编码器 | Section Acknowledgement / Insert Count Increment 字节进解码器流，占后续拍额度，`feed_decoder()` 回送 |
+| 提前确认（early_ack） | 开场可选开启；完整插入到齐但引用头块没发完时，解码器按 RFC 9204 §4.4.2 主动产生 ICI，**最迟收齐后下一拍开头入队** |
+| 两类反馈去重 + 入队顺序 | 提前 ICI 与节确认共用解码器流、按入队顺序发送；覆盖同一插入只累计一次，编码器**收齐整段反馈**才更新已确认插入数 |
+| 逐拍反馈字节 / 确认数 | 历史表逐拍展示节确认实发、ICI 实发、已见插入数、编码器已确认插入数；流表给每个头块的 RIC 与大小 |
 | 各流交付拍 + 每拍实发字节 | 历史表逐拍展示：额度、实发、分流字节、本拍交付、仍在等待 |
 | 阻塞复现样例 | “载入阻塞复现样例”一键编排；`examples/reproduce_blocking.py` 可脚本复现 |
+| 提前确认复现样例 | “载入提前确认样例”一键编排；`examples/reproduce_early_ack.py` 脚本复现“头块收齐前先收到确认” |
 | Docker Compose 启动 | `docker compose up --build`，访问 http://localhost:8000 |
 
 另外内置 QPACK 字节解析器（`app/qpack_inspect.py`），可解析头块前缀（RIC/Base）、
@@ -39,6 +43,51 @@ Indexed/Literal 字段表示、编码器四类指令、解码器三类反馈，�
 5. 编码器指令允许**分段到达**：半截指令期间流保持阻塞，补齐的当拍由 `feed_encoder` 解除。
 6. 反馈字节由 `feed_header`/`resume_header` 的返回值给出（本版本 pylsqpack 无 `flush_userdata`），
    包含 Section Acknowledgement（`0x80` 前缀）与 Insert Count Increment（`0x40` 前缀）。
+
+## 提前确认（early_ack）是怎么实现的
+
+实测 pylsqpack 1.1.3 的绑定层有个硬限制：`Decoder.feed_encoder()` 在 C 绑定里
+**丢弃了 ICI 控制数据**（`binding.c` 的 `lsqpack_dec_enc_in` 不带反馈缓冲），整个库
+只会通过 `feed_header`/`resume_header` 回 Section Acknowledgement，从不会主动吐 ICI。
+因此本模拟台在 pylsqpack 之外，按 RFC 9204 自行实现解码器侧的提前确认记账，字节仍交给
+真实编码器 `feed_decoder()` 校验（手工合成的标准 ICI 已验证可被 ls-qpack 正常接受）：
+
+1. **完整插入计数 `inserts_seen`**：引擎内置一个跟踪“指令结束位置”的确定性解析器
+   （`engine._count_complete_inserts`），只统计**完整**的 Insert With Name Reference /
+   Insert With Literal Name；半截指令不计，跨拍补齐的当拍才计入。Set Dynamic Table
+   Capacity 与 Duplicate 不增加插入计数。
+2. **下一拍开头入队**：每拍结尾快照上拍的完整插入数；下一拍开头若发现“上拍及更早
+   已到齐、但还没被任何反馈覆盖”的插入，就按 `01 + 6 位前缀整数` 编码一段 ICI 入解码器流，
+   保证插入在 K 拍到齐时，提前 ICI 最早 K+1 拍开头才出现，绝不在 K 拍内提前发出。
+3. **节确认照常回送 + 去重**：节交付时 Section ACK 照常入队，且若该节 RIC 引用的插入
+   尚无反馈覆盖，在节确认之后补一段 ICI。统一用 `inserts_feedback_queued` 高水位去重，
+   两类反馈覆盖同一插入只累计一次；RIC 以实际完整插入数封顶，避免超报。
+4. **收齐才确认**：ICI 分片在途时不记账，只有整段反馈发齐才推进编码器的
+   `inserts_acknowledged`（已确认插入数）。
+5. **共用队列与额度**：两类反馈都进同一条解码器流，按入队顺序发送，与请求流、编码器流
+   共享每拍 budget；逐拍历史给出两类反馈各自的实发字节和编码器确认数。
+
+> 调度约束（实测）：引擎固定“请求流 ID 升序 → 编码器流 → 解码器流”且拍内多轮扫描，
+> 因此引用某插入的头块总是先于其插入指令到齐（头块先排队、先被服务）。提前 ICI 的可观察
+> 窗口因此是“插入到齐、引用节尚未交付”——通过暂停编码器流 + 指令跨拍分片即可稳定复现，
+> 见 `examples/reproduce_early_ack.py`。
+
+## 实测：1 字节额度那一拍（max_blocked=1，early_ack 开）
+
+用 `trace-early-ack-demo-0001` 字段，ls-qpack 产出：自包含长头块 50B（流0，无指令）、
+插入指令 37B（内含 **2 条**插入）+ 引用头块 14B（流4，RIC=3）。暂停编码器流排空请求流后
+恢复，让指令跨拍：
+
+| 拍 | budget | 实发明细 | 结果 |
+| --- | --- | --- | --- |
+| 1 | 39 | settings 3B + 指令 36B | 第 1 条插入完整（seen=1），第 2 条半截不计 |
+| 2（关键拍） | 2 | 指令尾 1B + **解码器 ICI 1B** | 第 2 条插入到齐（seen=2）；那 1B 反馈是提前 ICI，编码器确认 acked=1 |
+| 下一拍前 | — | 加入同字段请求 | 新头块 **50B、RIC=0、无新指令**（max_blocked=1 下回退自包含字面量） |
+| 3 | 1 | request/8 头块 1B | 这 1B 用在新请求流的头块传输上 |
+| 4 | 1 | request/8 头块 1B（累计 2/50B，**未收齐**） | 编码器已确认插入 acked=1 —— **头块收齐前就收到了提前确认** |
+
+最终 `inserts_acknowledged == inserts_seen == 2`：两类反馈对同一插入只累计一次；
+节确认实发 1B、ICI 累计实发 2B。
 
 ## 快速开始
 
@@ -59,9 +108,10 @@ python3 -m flask --app app.server run --host 0.0.0.0 --port 8000
 ### 自测
 
 ```bash
-PYTHONPATH=. python3 tests/test_engine.py      # 10 项：阻塞/恢复/额度/反馈/上限回退/分片
-PYTHONPATH=. python3 tests/test_inspector.py   # 4 项：三类 QPACK 字节解析
-PYTHONPATH=. python3 examples/reproduce_blocking.py  # 端到端阻塞复现脚本
+PYTHONPATH=. python3 tests/test_engine.py      # 18 项：阻塞/恢复/额度/反馈/上限回退/分片/提前确认
+PYTHONPATH=. python3 tests/test_inspector.py   # 6 项：三类 QPACK 字节解析
+PYTHONPATH=. python3 examples/reproduce_blocking.py     # 端到端阻塞复现脚本
+PYTHONPATH=. python3 examples/reproduce_early_ack.py    # 提前确认：头块收齐前先收到 ICI
 ```
 
 ## 页面操作：手工复现一次阻塞
@@ -78,33 +128,40 @@ PYTHONPATH=. python3 examples/reproduce_blocking.py  # 端到端阻塞复现脚�
 
 | 方法/路径 | 作用 |
 | --- | --- |
-| `POST /api/session` `{max_blocked, budget}` | 初始化会话 |
+| `POST /api/session` `{max_blocked, budget, early_ack?}` | 初始化会话，`early_ack=true` 开启提前确认 |
 | `GET  /api/state` | 全量状态 |
 | `POST /api/tick` | 推进一拍，返回本拍记录与新状态 |
 | `POST /api/request` `{path, method?, headers?}` | 两拍之间加入请求（headers 支持数组或 `name: value` 多行文本） |
 | `POST /api/encoder/pause` / `/resume` | 暂停/恢复编码器指令流 |
 | `POST /api/budget` `{budget}` | 运行中调整每拍额度 |
 | `POST /api/sample/blocking` | 一键载入阻塞复现样例 |
+| `POST /api/sample/early-ack` | 一键载入提前确认样例（max_blocked=1、early_ack 开） |
 | `GET  /api/decode?kind=header|encoder|decoder&hex=...` | QPACK 字节解析 |
 
 ## 目录结构
 
 ```
 app/
-  engine.py          # 模拟引擎：会话、入队、逐拍调度、阻塞/恢复、反馈闭环
+  engine.py          # 模拟引擎：会话、入队、逐拍调度、阻塞/恢复、反馈闭环、提前确认
   qpack_inspect.py   # 展示用 QPACK 字节解析（无 Huffman 解码，只标注）
   server.py          # Flask 路由
   templates/index.html
   static/app.js, style.css
-tests/               # 14 项自测
+tests/               # 24 项自测（引擎 18 + 解析器 6）
 examples/reproduce_blocking.py
+examples/reproduce_early_ack.py
 Dockerfile, docker-compose.yml, requirements.txt
 ```
 
 ## 已知边界 / 待补项
 
 - 单进程内存态、单会话：刷新/多用户共享同一状态；后续可加 session 隔离或持久化。
-- 调度策略是固定的全局流顺序，未实现优先级帧、流级流量窗口；目标是教学可解释，不是真实网卡调度。
+- 调度策略是固定的全局流顺序（请求流 → 编码器流 → 解码器流）且拍内多轮扫描，未实现优先级帧、
+  流级流量窗口；目标是教学可解释，不是真实网卡调度。受此约束，引用插入的头块总会先于其插入
+  指令到齐，提前 ICI 的观察窗口为“插入到齐、引用节未交付”，需配合暂停/分片复现。
+- 提前确认的 ICI 字节由本引擎按 RFC 9204 合成（pylsqpack 1.1.3 绑定层不产生 ICI，详见上文），
+  已通过 `encoder.feed_decoder()` 验证可被真实 ls-qpack 接受；但编码器内部启发式（是否提前
+  驱逐表项、风险流计数）在该版本不受 ICI 影响，确认数仅作教学记账。
 - 解析器不做 Huffman 解压，字符串以 hex + 长度标注（教学定位，避免再造一个完整解码器）。
 - 动态表容量固定 4096 字节（`engine.TABLE_CAPACITY`），暂未在开场表单暴露。
 - 未模拟连接关闭、`cancel_stream` 的 UI 入口（引擎依赖的 pylsqpack 已提供该原语，接线即可）。

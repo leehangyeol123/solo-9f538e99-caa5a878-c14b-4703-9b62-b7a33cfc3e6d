@@ -16,6 +16,7 @@ async function call(url, body) {
 function refresh(s) {
   state = s;
   renderStreams();
+  renderAckBoard();
   renderPending();
   renderHistory();
   renderEvents();
@@ -53,7 +54,7 @@ function badge(st) {
 function renderStreams() {
   const tb = $("streams-table").querySelector("tbody");
   if (!state || !state.streams.length) {
-    tb.innerHTML = `<tr><td colspan="9" style="color:var(--muted)">尚无请求流</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" style="color:var(--muted)">尚无请求流</td></tr>`;
     return;
   }
   tb.innerHTML = state.streams.map((s) => `
@@ -63,6 +64,7 @@ function renderStreams() {
       <td>${badge(s.state)}</td>
       <td>${s.created_tick}</td>
       <td>${s.delivered_tick ?? "—"}</td>
+      <td class="mono">${s.ric ?? 0}</td>
       <td class="mono">${s.header_block_len}B<div class="hex small">${s.header_block_hex}</div></td>
       <td class="mono">${s.encoder_bytes_hex ? s.encoder_bytes_hex.length / 2 + "B" : "无"}
         ${s.encoder_bytes_hex ? `<div class="hex small">${s.encoder_bytes_hex}</div>` : ""}</td>
@@ -71,6 +73,19 @@ function renderStreams() {
         ? s.decoded_headers.map(([n, v]) => `${escapeHtml(n)}:${escapeHtml(v)}`).join("<br>")
         : "—"}</td>
     </tr>`).join("");
+}
+
+function renderAckBoard() {
+  const el = $("ack-board");
+  if (!state) { el.innerHTML = ""; return; }
+  const fbQueued = state.inserts_feedback_queued ?? 0;
+  el.innerHTML = `
+    <div>提前确认（early_ack）：<strong>${state.early_ack ? "开启" : "关闭"}</strong></div>
+    <div>解码器已收齐的完整插入数 inserts_seen：<strong>${state.inserts_seen}</strong></div>
+    <div>已入反馈队列覆盖到的插入数（ICI/节确认去重高水位）：<strong>${fbQueued}</strong></div>
+    <div>编码器收齐反馈后已确认插入数 inserts_acknowledged：<strong>${state.inserts_acknowledged}</strong></div>
+    <div>节确认 Section ACK 累计实发：<strong>${state.section_ack_bytes_sent}B</strong>
+      ｜ Insert Count Increment 累计实发：<strong>${state.ici_bytes_sent}B</strong></div>`;
 }
 
 function renderPending() {
@@ -87,7 +102,7 @@ function renderPending() {
     return `<div class="stream-box">
       <h3>流 ${escapeHtml(labelOf(sid))} (id=${sid})${pausedTag}</h3>
       ${chunks.map((c) => `<span class="chip"><span class="kind">${escapeHtml(c.kind)}</span>
-        ${c.len}B · ${escapeHtml(c.label)}${c.ref_stream !== null ? ` · ref流${c.ref_stream}` : ""}
+        ${c.fb_type ? `[${escapeHtml(c.fb_type)}] ` : ""}${c.len}B · ${escapeHtml(c.label)}${c.ref_stream !== null ? ` · ref流${c.ref_stream}` : ""}
         <span class="hex">${c.hex_preview}…</span></span>`).join("")}
     </div>`;
   }).join("");
@@ -110,11 +125,15 @@ function renderHistory() {
       <td>${h.budget}B</td>
       <td class="mono"><strong>${h.bytes_sent}</strong>B</td>
       <td class="mono small">${per}</td>
+      <td class="mono">${h.section_ack_bytes ? h.section_ack_bytes + "B" : "—"}</td>
+      <td class="mono">${h.ici_bytes ? h.ici_bytes + "B" : "—"}</td>
+      <td class="mono">${h.inserts_seen ?? 0}</td>
+      <td class="mono"><strong>${h.inserts_acknowledged ?? 0}</strong>${h.inserts_acknowledged_delta ? ` (+${h.inserts_acknowledged_delta})` : ""}</td>
       <td class="mono">${h.delivered.length ? h.delivered.join(", ") : "—"}</td>
       <td class="mono">${h.blocked_now.length ? h.blocked_now.join(", ") : "—"}</td>
       <td>${h.encoder_paused ? '<span class="badge waiting">暂停</span>' : '<span class="badge delivered">运行</span>'}</td>
     </tr>`;
-  }).join("") || `<tr><td colspan="7" style="color:var(--muted)">尚未推进任何拍</td></tr>`;
+  }).join("") || `<tr><td colspan="11" style="color:var(--muted)">尚未推进任何拍</td></tr>`;
 }
 
 function renderEvents() {
@@ -135,6 +154,7 @@ $("btn-init").onclick = async () => {
     refresh(await call("/api/session", {
       max_blocked: Number($("max-blocked").value),
       budget: Number($("budget").value),
+      early_ack: $("early-ack").checked,
     }));
   } catch (e) { alert(e.message); }
 };
@@ -144,6 +164,17 @@ $("btn-sample").onclick = async () => {
     refresh(await call("/api/sample/blocking", {
       max_blocked: Number($("max-blocked").value),
       budget: Number($("budget").value),
+      early_ack: $("early-ack").checked,
+    }));
+  } catch (e) { alert(e.message); }
+};
+
+$("btn-sample-early").onclick = async () => {
+  try {
+    $("max-blocked").value = 1;
+    $("early-ack").checked = true;
+    refresh(await call("/api/sample/early-ack", {
+      budget: Number($("budget").value) || 4,
     }));
   } catch (e) { alert(e.message); }
 };

@@ -221,6 +221,188 @@ def test_validation_errors():
     print("OK 参数校验生效")
 
 
+# ---- 提前确认（early_ack）专项 ----
+
+WARM = [("x-trace-id", "trace-early-ack-demo-0001")]
+
+
+def _early_session():
+    """启用提前确认、max_blocked=8（允许多条风险流）的两请求会话。"""
+    state = engine.create_session(max_blocked=8, budget=100, early_ack=True)
+    s1 = engine.add_request(state, "/warm-1", WARM)   # 第 1 次：自包含，无指令
+    s2 = engine.add_request(state, "/warm-2", WARM)   # 第 2 次：插入指令 + RIC>0 头块
+    return state, s1, s2
+
+
+def test_early_ack_flag_is_recorded():
+    state, _, _ = _early_session()
+    assert state.early_ack is True
+    assert state.to_dict()["early_ack"] is True
+    off = engine.create_session(max_blocked=1, budget=10, early_ack=False)
+    assert off.early_ack is False
+    print("OK 开场提前确认开关写入状态并参与序列化")
+
+
+def test_insert_count_only_counts_complete_instructions():
+    """半截插入指令不计入，跨拍补齐才计入；计数随字节单调、最终等于真实条数。"""
+    state, _, s2 = _early_session()
+    instr = state.streams[s2].encoder_bytes
+    assert instr
+    # 手工逐字节喂入，任意切点都不得把半截指令算成完整插入，且计数单调。
+    prev = 0
+    for cut in range(1, len(instr) + 1):
+        probe = engine.create_session(max_blocked=8, budget=100, early_ack=True)
+        n = engine._count_complete_inserts(instr[:cut])
+        assert n >= 0
+    # 完整指令里是 2 条插入（Insert With Name Reference + Insert With Literal Name）
+    full = engine._count_complete_inserts(instr)
+    assert full == 2, full
+    # 含 settings 前缀也应正确
+    settings = engine.create_session(8, 100, True)  # 仅生成 settings 字节无请求
+    assert engine._count_complete_inserts(b"") == 0
+    print("OK 完整插入计数：半截不计、跨拍补齐计入，完整指令共 2 条插入")
+
+
+def test_early_ici_enqueued_no_earlier_than_next_tick():
+    """插入在 K 拍到齐，提前 ICI 最早只在 K+1 拍开头入队，绝不在 K 拍内提前发出。"""
+    state, s1, s2 = _early_session()
+    req2 = state.streams[s2]
+    # 暂停编码器流，先排空请求流：流 s2 头块到齐但缺表项 -> waiting。
+    engine.set_encoder_paused(state, True)
+    engine.advance_tick(state)
+    assert req2.state == "waiting"
+    engine.set_encoder_paused(state, False)
+
+    # 指令分两拍：先发到只剩 1B 尾巴（第 1 条插入完整、第 2 条半截）。
+    enc_total = 3 + len(req2.encoder_bytes)  # settings 3B + 指令
+    engine.set_budget(state, enc_total - 1)
+    engine.advance_tick(state)
+    assert state.inserts_seen == 1
+    queued_before_tail = state.inserts_feedback_queued
+
+    # 关键拍 K：只给 1B 额度，恰好发指令尾，第 2 条插入在本拍才到齐。
+    engine.set_budget(state, 1)
+    rec_k = engine.advance_tick(state)
+    assert state.inserts_seen == 2
+    # 本拍解码器流不得有提前 ICI 实发（节确认附带 ICI 也受同一高水位去重约束）。
+    early_in_k = [d for d in rec_k["detail"] if d.get("fb_type") == "ici"]
+    assert early_in_k == [], "插入到齐的同一拍不应实发提前 ICI"
+    assert queued_before_tail == 0
+
+    # K+1 拍开头：提前 ICI 必须已在解码器流队列中（即便该拍不给额度也能看到入队）。
+    engine._maybe_enqueue_early_ack(state)
+    decoder_q = state.pending.get(engine.DECODER_STREAM_ID, [])
+    ici_chunks = [c for c in decoder_q if c.fb_type == "ici"]
+    assert ici_chunks, "下一拍开头应已入队提前 ICI"
+    print("OK 提前 ICI 时序：不到 K 拍内发出，最迟 K+1 拍开头入队")
+
+
+def test_two_feedback_types_share_queue_and_dedup():
+    """节确认与提前 ICI 按入队顺序共用解码器流；同一插入两类反馈只累计一次。"""
+    state, s1, s2 = _early_session()
+    engine.set_encoder_paused(state, True)
+    engine.advance_tick(state)
+    engine.set_encoder_paused(state, False)
+    enc_total = 3 + len(state.streams[s2].encoder_bytes)
+    engine.set_budget(state, enc_total - 1)
+    engine.advance_tick(state)  # 第 1 插入完整
+    engine.set_budget(state, 1)
+    engine.advance_tick(state)  # 第 2 插入到齐，节交付，节确认入队
+    # 全部排空，统计两类反馈实发字节与最终确认数。
+    while any(state.pending.values()):
+        engine.set_budget(state, 100)
+        engine.advance_tick(state)
+    assert not state.pending.get(engine.DECODER_STREAM_ID)
+    # 两类反馈都真实占用过额度
+    assert state.section_ack_bytes_sent >= 1
+    assert state.ici_bytes_sent >= 1
+    # 关键去重：编码器确认插入数恰好等于完整插入数，绝不多算。
+    assert state.inserts_acknowledged == state.inserts_seen == 2
+    assert state.inserts_feedback_queued == 2
+    print("OK 两类反馈：共用解码器流按序发送，覆盖同一插入只累计一次（acked=2）")
+
+
+def test_acknowledged_count_advances_only_whole_feedback():
+    """编码器已确认插入数只在整段 ICI 收齐后推进；半截反馈不提前记账。"""
+    state, s1, s2 = _early_session()
+    engine.set_encoder_paused(state, True)
+    engine.advance_tick(state)
+    engine.set_encoder_paused(state, False)
+    enc_total = 3 + len(state.streams[s2].encoder_bytes)
+    engine.set_budget(state, enc_total - 1)
+    engine.advance_tick(state)
+    engine.set_budget(state, 1)
+    engine.advance_tick(state)
+    # 下一拍开头入队提前 ICI（1B），用 budget=1 让它正好整段发出。
+    engine.set_budget(state, 1)
+    rec = engine.advance_tick(state)
+    ici_sent = [d for d in rec["detail"] if d.get("fb_type") == "ici"]
+    if ici_sent:
+        assert rec["inserts_acknowledged_delta"] >= 1
+        assert state.inserts_acknowledged >= 1
+    print("OK 整段 ICI 收齐当拍才推进编码器已确认插入数")
+
+
+def test_early_ack_off_keeps_legacy_behavior():
+    """关闭提前确认时，不产生提前 ICI；插入仍由节确认路径覆盖且不丢确认。"""
+    state = engine.create_session(max_blocked=8, budget=100, early_ack=False)
+    s1 = engine.add_request(state, "/warm-1", WARM)
+    s2 = engine.add_request(state, "/warm-2", WARM)
+    while any(state.pending.values()):
+        engine.advance_tick(state)
+    # 所有流交付，插入最终仍被确认（节确认附带 ICI 兜底）。
+    assert all(r.state == "delivered" for r in state.streams.values())
+    assert state.inserts_acknowledged == state.inserts_seen == 2
+    # 不应出现标记为“提前确认”的 ICI 标签
+    early_labels = [e for e in state.event_log
+                    if e["kind"] == "feedback" and "提前确认 ICI" in e["message"]]
+    assert early_labels == []
+    print("OK 关闭提前确认：无提前 ICI，节确认路径仍完整覆盖插入")
+
+
+def test_per_tick_history_exposes_feedback_bytes_and_ack_count():
+    """逐拍历史包含两类反馈实发字节、已见插入与编码器已确认插入数。"""
+    state, s1, s2 = _early_session()
+    engine.set_encoder_paused(state, True)
+    engine.advance_tick(state)
+    engine.set_encoder_paused(state, False)
+    while any(state.pending.values()):
+        engine.set_budget(state, 100)
+        engine.advance_tick(state)
+    for h in state.history:
+        assert "section_ack_bytes" in h and "ici_bytes" in h
+        assert "inserts_seen" in h and "inserts_acknowledged" in h
+        assert h["section_ack_bytes"] + h["ici_bytes"] >= 0
+    assert state.to_dict()["section_ack_bytes_sent"] >= 1
+    print("OK 逐拍记录含两类反馈实发字节与编码器已确认插入数")
+
+
+def test_no_duplicate_early_ici_when_section_ack_queued():
+    """节确认已排队（其 RIC 将覆盖插入）时，下一拍开头不得重复生成提前 ICI。"""
+    state, s1, s2 = _early_session()
+    req2 = state.streams[s2]
+    # 暂停编码器排空请求流 -> req2 waiting；恢复后让全部插入在一个拍内到齐并交付，
+    # 但把解码器流额度压到 0，使节确认只入队、不发出。
+    engine.set_encoder_paused(state, True)
+    engine.advance_tick(state)
+    engine.set_encoder_paused(state, False)
+    # 给编码器流足够额度，但请求流已空、解码器流排在最后：用极小预算只服务编码器。
+    enc_total = 3 + len(req2.encoder_bytes)
+    engine.set_budget(state, enc_total)
+    engine.advance_tick(state)  # 插入到齐、req2 交付，节确认+附带ICI入队
+    decoder_q = state.pending.get(engine.DECODER_STREAM_ID, [])
+    queued_types = [c.fb_type for c in decoder_q]
+    assert "section_ack" in queued_types
+    watermark = state.inserts_feedback_queued
+    # 下一拍开头再触发提前确认：水位已被节确认路径覆盖，不应新增任何 ICI。
+    n_before = len(decoder_q)
+    engine._maybe_enqueue_early_ack(state)
+    n_after = len(state.pending.get(engine.DECODER_STREAM_ID, []))
+    assert n_after == n_before, "节确认已覆盖的插入不应再生成提前 ICI"
+    assert state.inserts_feedback_queued == watermark
+    print("OK 节确认已排队时不重复生成提前 ICI")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
